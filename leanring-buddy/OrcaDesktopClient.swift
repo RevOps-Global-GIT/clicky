@@ -76,15 +76,19 @@ final class OrcaDesktopClient {
         var request = try makeRequest(path: "/api/voice-turn")
         let boundary = "Boundary-\(UUID().uuidString)"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.setValue("1", forHTTPHeaderField: "X-Orca-Desktop-Fast-Path")
         request.httpBody = makeVoiceTurnMultipartBody(
             boundary: boundary,
             message: promptText,
             image: selectedImage
         )
 
+        let requestStartedAt = Date()
         let (data, response) = try await session.data(for: request)
+        let requestDurationMs = Int(Date().timeIntervalSince(requestStartedAt) * 1000)
         let httpStatusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
         let payload = try? JSONDecoder().decode(VoiceTurnResponse.self, from: data)
+        print("⏱️ Orca voice turn API: \(requestDurationMs)ms HTTP \(httpStatusCode)")
 
         guard (200...299).contains(httpStatusCode), payload?.ok != false else {
             let message = payload?.error
@@ -188,6 +192,11 @@ final class OrcaDesktopClient {
         body.appendOrcaMultipartTextPart(
             name: "message",
             value: message,
+            boundary: boundary
+        )
+        body.appendOrcaMultipartTextPart(
+            name: "response_mode",
+            value: "desktop_fast_text",
             boundary: boundary
         )
 
