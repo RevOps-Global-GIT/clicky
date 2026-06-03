@@ -43,17 +43,19 @@ If you want to do it yourself, here's the deal.
 
 - macOS 14.2+ (for ScreenCaptureKit)
 - Xcode 15+
-- An Orca session bearer token for an authorized user. Set it at runtime with
-  `UserDefaults` key `OrcaSessionBearerToken`, or inject `OrcaSessionBearerToken`
-  in `Info.plist` for local development only.
+- An Orca shared PIN or session bearer token for an authorized user. Prefer
+  setting the shared PIN at runtime with `UserDefaults` key `OrcaSharedPIN`;
+  Clicky exchanges it for a session token through `/api/auth/login` and stores
+  the returned token as `OrcaSessionBearerToken`. You can still inject
+  `OrcaSessionBearerToken` in `Info.plist` for local development only.
 
 ### 1. Configure Orca
 
 The default Orca base URL is `https://orca.revopsglobal.com`. Override it with
 `OrcaBaseURL` in `Info.plist` only when testing against a local Orca server.
 
-The app authenticates to Orca with `Authorization: Bearer <token>`. Do not
-commit real session tokens.
+The app authenticates to Orca with `Authorization: Bearer <token>` after the
+PIN-to-session exchange. Do not commit real PINs or session tokens.
 
 ### 2. Open in Xcode and run
 

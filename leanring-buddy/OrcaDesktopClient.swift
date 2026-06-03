@@ -45,6 +45,7 @@ final class OrcaDesktopClient {
 
     private let baseURL: URL
     private let session: URLSession
+    private let userDefaults: UserDefaults
     private var audioPlayer: AVAudioPlayer?
 
     var isPlaying: Bool {
@@ -53,17 +54,24 @@ final class OrcaDesktopClient {
 
     init(
         baseURLString: String = AppBundleConfiguration.stringValue(forKey: "OrcaBaseURL")
-            ?? "https://orca.revopsglobal.com"
+            ?? "https://orca.revopsglobal.com",
+        session: URLSession? = nil,
+        userDefaults: UserDefaults = .standard
     ) {
         self.baseURL = URL(string: baseURLString.trimmingCharacters(in: CharacterSet(charactersIn: "/")))!
+        self.userDefaults = userDefaults
 
-        let configuration = URLSessionConfiguration.default
-        configuration.timeoutIntervalForRequest = 45
-        configuration.timeoutIntervalForResource = 90
-        configuration.waitsForConnectivity = true
-        configuration.urlCache = nil
-        configuration.httpCookieStorage = nil
-        self.session = URLSession(configuration: configuration)
+        if let session {
+            self.session = session
+        } else {
+            let configuration = URLSessionConfiguration.default
+            configuration.timeoutIntervalForRequest = 45
+            configuration.timeoutIntervalForResource = 90
+            configuration.waitsForConnectivity = true
+            configuration.urlCache = nil
+            configuration.httpCookieStorage = nil
+            self.session = URLSession(configuration: configuration)
+        }
     }
 
     func sendVoiceTurn(
@@ -73,20 +81,22 @@ final class OrcaDesktopClient {
     ) async throws -> String {
         let selectedImage = screenImages.first
         let promptText = makePromptText(transcript: transcript, screenImages: screenImages)
-        var request = try makeRequest(path: "/api/voice-turn")
         let boundary = "Boundary-\(UUID().uuidString)"
-        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        request.setValue("1", forHTTPHeaderField: "X-Orca-Desktop-Fast-Path")
-        request.httpBody = makeVoiceTurnMultipartBody(
-            boundary: boundary,
-            message: promptText,
-            image: selectedImage
-        )
 
         let requestStartedAt = Date()
-        let (data, response) = try await session.data(for: request)
+        let (data, httpResponse) = try await performAuthenticatedRequest {
+            var request = try makeRequest(path: "/api/voice-turn")
+            request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+            request.setValue("1", forHTTPHeaderField: "X-Orca-Desktop-Fast-Path")
+            request.httpBody = makeVoiceTurnMultipartBody(
+                boundary: boundary,
+                message: promptText,
+                image: selectedImage
+            )
+            return request
+        }
         let requestDurationMs = Int(Date().timeIntervalSince(requestStartedAt) * 1000)
-        let httpStatusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
+        let httpStatusCode = httpResponse.statusCode
         let payload = try? JSONDecoder().decode(VoiceTurnResponse.self, from: data)
         print("⏱️ Orca voice turn API: \(requestDurationMs)ms HTTP \(httpStatusCode)")
 
@@ -119,11 +129,12 @@ final class OrcaDesktopClient {
     }
 
     func fetchRealtimeSession() async throws -> RealtimeSession {
-        var request = try makeRequest(path: "/api/realtime-session")
-        request.httpBody = Data("{}".utf8)
-
-        let (data, response) = try await session.data(for: request)
-        let httpStatusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
+        let (data, httpResponse) = try await performAuthenticatedRequest {
+            var request = try makeRequest(path: "/api/realtime-session")
+            request.httpBody = Data("{}".utf8)
+            return request
+        }
+        let httpStatusCode = httpResponse.statusCode
         guard (200...299).contains(httpStatusCode) else {
             let responseText = String(data: data, encoding: .utf8) ?? "Orca returned HTTP \(httpStatusCode)."
             throw NSError(
@@ -156,18 +167,91 @@ final class OrcaDesktopClient {
         audioPlayer = nil
     }
 
+    private func performAuthenticatedRequest(_ requestBuilder: () throws -> URLRequest) async throws -> (Data, HTTPURLResponse) {
+        _ = try await ensureSessionBearerToken()
+
+        var request = try requestBuilder()
+        var (data, response) = try await session.data(for: request)
+        var httpResponse = try Self.httpResponse(from: response)
+
+        if httpResponse.statusCode == 401, try await refreshSessionBearerTokenForRetry() {
+            request = try requestBuilder()
+            (data, response) = try await session.data(for: request)
+            httpResponse = try Self.httpResponse(from: response)
+        }
+
+        return (data, httpResponse)
+    }
+
+    private func ensureSessionBearerToken() async throws -> String? {
+        if let token = Self.sessionBearerToken(userDefaults: userDefaults) {
+            return token
+        }
+
+        return try await signInWithSharedPIN()
+    }
+
+    private func refreshSessionBearerTokenForRetry() async throws -> Bool {
+        userDefaults.removeObject(forKey: "OrcaSessionBearerToken")
+        return try await signInWithSharedPIN() != nil
+    }
+
+    private func signInWithSharedPIN() async throws -> String? {
+        guard let sharedPIN = Self.sharedPIN(userDefaults: userDefaults) else {
+            return nil
+        }
+
+        var request = URLRequest(url: endpointURL(path: "/api/auth/login"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "pin": sharedPIN,
+            "trustedDevice": true,
+        ])
+
+        let (data, response) = try await session.data(for: request)
+        let httpStatusCode = try Self.httpResponse(from: response).statusCode
+        guard (200...299).contains(httpStatusCode) else {
+            let responseText = String(data: data, encoding: .utf8) ?? "Orca login returned HTTP \(httpStatusCode)."
+            throw NSError(
+                domain: "OrcaDesktopClient",
+                code: httpStatusCode,
+                userInfo: [NSLocalizedDescriptionKey: responseText]
+            )
+        }
+
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let sessionToken = (json["sessionToken"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !sessionToken.isEmpty else {
+            throw NSError(
+                domain: "OrcaDesktopClient",
+                code: -4,
+                userInfo: [NSLocalizedDescriptionKey: "Orca login response was missing a session token."]
+            )
+        }
+
+        userDefaults.set(sessionToken, forKey: "OrcaSessionBearerToken")
+        return sessionToken
+    }
+
     private func makeRequest(path: String) throws -> URLRequest {
-        let url = baseURL.appendingPathComponent(path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+        let url = endpointURL(path: path)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        if let bearerToken = Self.sessionBearerToken() {
+        if let bearerToken = Self.sessionBearerToken(userDefaults: userDefaults) {
             request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
         }
 
         return request
+    }
+
+    private func endpointURL(path: String) -> URL {
+        baseURL.appendingPathComponent(path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
     }
 
     private func makePromptText(transcript: String, screenImages: [LabeledImage]) -> String {
@@ -227,14 +311,43 @@ final class OrcaDesktopClient {
         print("🔊 Orca audio: playing \(audioData.count / 1024)KB")
     }
 
-    private static func sessionBearerToken() -> String? {
-        if let token = UserDefaults.standard.string(forKey: "OrcaSessionBearerToken")?
+    private static func httpResponse(from response: URLResponse) throws -> HTTPURLResponse {
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw NSError(
+                domain: "OrcaDesktopClient",
+                code: -5,
+                userInfo: [NSLocalizedDescriptionKey: "Orca returned a non-HTTP response."]
+            )
+        }
+
+        return httpResponse
+    }
+
+    private static func sessionBearerToken(userDefaults: UserDefaults) -> String? {
+        if let token = userDefaults.string(forKey: "OrcaSessionBearerToken")?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !token.isEmpty {
             return token
         }
 
         return AppBundleConfiguration.stringValue(forKey: "OrcaSessionBearerToken")
+    }
+
+    private static func sharedPIN(userDefaults: UserDefaults) -> String? {
+        if let sharedPIN = userDefaults.string(forKey: "OrcaSharedPIN")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !sharedPIN.isEmpty {
+            return sharedPIN
+        }
+
+        if let sharedPIN = userDefaults.string(forKey: "OrcaSessionPIN")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !sharedPIN.isEmpty {
+            return sharedPIN
+        }
+
+        return AppBundleConfiguration.stringValue(forKey: "OrcaSharedPIN")
+            ?? AppBundleConfiguration.stringValue(forKey: "OrcaSessionPIN")
     }
 }
 

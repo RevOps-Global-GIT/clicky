@@ -12,6 +12,8 @@
 	<string>https://orca.revopsglobal.com</string>
 	<key>OrcaSessionBearerToken</key>
 	<string></string>
+	<key>OrcaSharedPIN</key>
+	<string></string>
 	<key>VoiceTranscriptionProvider</key>
 	<string>apple</string>
 	<key>NSMicrophoneUsageDescription</key>
